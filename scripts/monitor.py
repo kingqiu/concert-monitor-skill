@@ -20,6 +20,7 @@ from datetime import datetime
 # ─────────────────────────────────────────────
 OUTPUT_DIR = os.path.dirname(os.path.abspath(__file__))
 ARTISTS_FILE = os.path.join(OUTPUT_DIR, "artists.json")
+CITIES_FILE = os.path.join(OUTPUT_DIR, "cities.json")
 LAST_RESULTS_FILE = os.path.join(OUTPUT_DIR, "last_results.json")
 
 def load_watch_artists():
@@ -34,7 +35,21 @@ def load_watch_artists():
             pass
     return ["张震岳", "周杰伦"]
 
+
+def load_watch_cities():
+    """从 cities.json 加载城市过滤列表，空列表表示监控所有城市"""
+    if os.path.exists(CITIES_FILE):
+        try:
+            with open(CITIES_FILE, "r", encoding="utf-8") as f:
+                cities = json.load(f)
+                if isinstance(cities, list):
+                    return cities
+        except Exception:
+            pass
+    return []  # 空列表 = 不过滤，监控所有城市
+
 WATCH_ARTISTS = load_watch_artists()
+WATCH_CITIES = load_watch_cities()
 
 # ─────────────────────────────────────────────
 # HTTP 工具
@@ -103,6 +118,11 @@ def search_maoyan(keyword, city_id=0, page_size=20):
         name = item.get("name", "")
         shop = item.get("shopName", "")         # 场馆名
         show_time = item.get("showTimeRange", "")
+
+        # 过滤推广内容（格瓦拉等广告块）
+        item_text = f"{name}{shop}"
+        if "格瓦拉" in item_text or "广告" in name:
+            continue
 
         # 从场馆名提取城市（前两字）
         city = shop[:2] if shop else "未知"
@@ -307,12 +327,17 @@ def diff_results(artist, new_results, last_results):
 # ─────────────────────────────────────────────
 def format_report(results_by_artist, diff_by_artist, now_str):
     """
-    生成推送报告文本
-    results_by_artist: {artist: [results]}
-    diff_by_artist: {artist: {"added": [...], "removed": [...]}}
+    生成推送报告文本（Discord 友好格式，避免链接预览卡片）
     """
+    import re
+
     lines = [f"🎤 演唱会监控播报 · {now_str}"]
-    lines.append(f"关注歌手：{'、'.join(WATCH_ARTISTS)}")
+    artist_str = '、'.join(WATCH_ARTISTS)
+    if WATCH_CITIES:
+        city_str = '、'.join(WATCH_CITIES)
+        lines.append(f"关注歌手：{artist_str}（城市：{city_str}）")
+    else:
+        lines.append(f"关注歌手：{artist_str}（全国）")
     lines.append("")
 
     has_any = False
@@ -322,25 +347,34 @@ def format_report(results_by_artist, diff_by_artist, now_str):
         added = diff["added"]
 
         if not results:
-            lines.append(f"**{artist}**：三平台均无在售演出，持续监控中。")
+            lines.append(f"**{artist}** · 0 场")
+            lines.append("三平台均无在售演出，持续监控中。")
+            lines.append("")
             continue
 
         has_any = True
-        lines.append(f"**{artist}** · 共 {len(results)} 场在售")
-        lines.append("")
-        lines.append("| 平台 | 演出名称 | 城市/场馆 | 日期 | 票价 | 状态 |")
-        lines.append("|------|---------|---------|------|------|------|")
-        for r in results:
-            name = r["name"][:25] + "…" if len(r["name"]) > 25 else r["name"]
-            venue = r.get("venue", r["city"])[:15]
-            lines.append(
-                f"| {r['platform']} | [{name}]({r['url']}) | {venue} | {r['date']} | {r['price_range']} | {r['status']} |"
-            )
-        lines.append("")
+        lines.append(f"🎸 {artist} · {len(results)} 场在售")
 
         if added:
-            lines.append(f"> ⚡ **新增 {len(added)} 场**：{'、'.join(r['name'][:15] for r in added)}")
+            lines.append(f"⚡ 新增 {len(added)} 场")
+
         lines.append("")
+
+        for i, r in enumerate(results, 1):
+            # 清理演出名：去掉开头的 [前缀] 干扰内容
+            name = re.sub(r'^\[[^\]]{1,15}\]', '', r["name"])
+            # 截断过长的名字
+            if len(name) > 20:
+                name = name[:20] + "…"
+            venue = r.get("venue", r.get("city", ""))
+            # URL 用 < > 包裹，防止 Discord 生成预览卡片
+            url = f"<{r['url']}>"
+
+            lines.append(f"{i}\u20e3 {name}")
+            lines.append(f"   📍 {venue} | {r['date']}")
+            lines.append(f"   💰 {r['price_range']} | 🎫 {r['status']}")
+            lines.append(f"   🔗 <{r['url']}>")
+            lines.append("")
 
     if not has_any:
         lines.append("📭 所有关注歌手当前三平台均无在售演出，持续监控中。")
@@ -434,14 +468,18 @@ def main():
 
         combined = maoyan + damai + showstart
 
-        # 去重（同一演出可能在多平台，按名称前10字符）
-        seen_names = set()
+        # 去重（按 performanceId，id 字段已包含平台前缀如 maoyan_xxx）
+        seen_ids = set()
         deduped = []
         for r in combined:
-            key = r["name"][:10]
-            if key not in seen_names:
-                seen_names.add(key)
+            rid = r["id"]
+            if rid not in seen_ids:
+                seen_ids.add(rid)
                 deduped.append(r)
+
+        # 城市过滤（WATCH_CITIES 非空时只保留指定城市的演出）
+        if WATCH_CITIES:
+            deduped = [r for r in deduped if r.get("city", "") in WATCH_CITIES]
 
         results_by_artist[artist] = deduped
         added, removed = diff_results(artist, deduped, last_results)
